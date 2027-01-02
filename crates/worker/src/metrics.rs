@@ -79,7 +79,7 @@ impl BoundedLabels {
     }
 
     fn is_full(&self, admitted: usize) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-util"))]
         if labels_full::on_this_thread() {
             return true;
         }
@@ -90,33 +90,124 @@ impl BoundedLabels {
 /// The `model` label for a client's `model_id`: its interned copy, or the sentinel `other` once
 /// `MAX_MODEL_LABELS` names are admitted or where the name is too long.
 pub fn intern_model_label(model_id: &str) -> Arc<str> {
+    #[cfg(any(test, feature = "test-util"))]
+    if let Some(label) = local_model_labels::try_intern(model_id) {
+        return label;
+    }
     MODEL_LABELS.intern(model_id)
 }
 
-#[cfg(test)]
-pub(crate) mod labels_full {
-    use std::cell::Cell;
+#[cfg(any(test, feature = "test-util"))]
+pub mod labels_full {
+    use std::{
+        cell::{Cell, RefCell},
+        marker::PhantomData,
+    };
 
     thread_local! {
-        static FULL: Cell<bool> = const { Cell::new(false) };
+        static NEXT_SEQ: Cell<u64> = const { Cell::new(0) };
+        static LIVE_HOLDS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
     }
 
+    #[derive(Debug)]
     #[must_use = "the say ends when the guard drops"]
-    pub(crate) struct Full(());
+    pub struct Full {
+        seq: u64,
+        _not_send: PhantomData<*const ()>,
+    }
 
     impl Drop for Full {
         fn drop(&mut self) {
-            FULL.set(false);
+            let _ = LIVE_HOLDS.try_with(|cell| {
+                let mut holds = cell.borrow_mut();
+                if let Some(pos) = holds.iter().rposition(|&seq| seq == self.seq) {
+                    holds.remove(pos);
+                }
+            });
         }
     }
 
-    pub(crate) fn hold_on_this_thread() -> Full {
-        FULL.set(true);
-        Full(())
+    pub fn hold_on_this_thread() -> Full {
+        let seq = NEXT_SEQ.get() + 1;
+        NEXT_SEQ.set(seq);
+        LIVE_HOLDS.with(|cell| cell.borrow_mut().push(seq));
+        Full {
+            seq,
+            _not_send: PhantomData,
+        }
+    }
+
+    pub(super) fn current_seq() -> u64 {
+        NEXT_SEQ.get()
+    }
+
+    pub(super) fn held_since(entry_seq: u64) -> bool {
+        LIVE_HOLDS.with(|cell| cell.borrow().last().is_some_and(|&seq| seq > entry_seq))
     }
 
     pub(super) fn on_this_thread() -> bool {
-        FULL.get()
+        LIVE_HOLDS.with(|cell| !cell.borrow().is_empty())
+    }
+}
+
+#[cfg(any(test, feature = "test-util"))]
+pub(crate) mod local_model_labels {
+    use std::{cell::RefCell, marker::PhantomData, sync::Arc};
+
+    use rustc_hash::FxHashMap;
+
+    use super::{labels_full, BOUNDED_LABEL_SENTINEL_ARC, MAX_LABEL_BYTES, MAX_MODEL_LABELS};
+
+    struct Scope {
+        map: FxHashMap<String, Arc<str>>,
+        full_seq_at_entry: u64,
+    }
+
+    thread_local! {
+        static LOCAL: RefCell<Option<Scope>> = const { RefCell::new(None) };
+    }
+
+    #[must_use = "the thread-local model label set ends when the guard drops"]
+    pub(crate) struct LocalModelLabels {
+        previous: Option<Scope>,
+        _not_send: PhantomData<*const ()>,
+    }
+
+    impl Drop for LocalModelLabels {
+        fn drop(&mut self) {
+            let _ = LOCAL.try_with(|cell| *cell.borrow_mut() = self.previous.take());
+        }
+    }
+
+    pub(crate) fn isolate_on_this_thread() -> LocalModelLabels {
+        let scope = Scope {
+            map: FxHashMap::default(),
+            full_seq_at_entry: labels_full::current_seq(),
+        };
+        let previous = LOCAL.with(|cell| cell.borrow_mut().replace(scope));
+        LocalModelLabels {
+            previous,
+            _not_send: PhantomData,
+        }
+    }
+
+    pub(super) fn try_intern(model_id: &str) -> Option<Arc<str>> {
+        LOCAL.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            let scope = slot.as_mut()?;
+            if let Some(existing) = scope.map.get(model_id) {
+                return Some(Arc::clone(existing));
+            }
+            if model_id.len() > MAX_LABEL_BYTES
+                || labels_full::held_since(scope.full_seq_at_entry)
+                || scope.map.len() >= MAX_MODEL_LABELS
+            {
+                return Some(Arc::clone(&BOUNDED_LABEL_SENTINEL_ARC));
+            }
+            let label: Arc<str> = Arc::from(model_id);
+            scope.map.insert(model_id.to_owned(), Arc::clone(&label));
+            Some(label)
+        })
     }
 }
 
@@ -523,5 +614,126 @@ mod tests {
         }
         let met = intern_model_label("a-model-met-while-full");
         assert_eq!(&*met, "a-model-met-while-full");
+    }
+
+    #[test]
+    fn local_model_labels_isolate_without_polluting_the_global_set() {
+        use std::panic::catch_unwind;
+
+        let model = "a-model-only-in-local-scope";
+        let _outer = local_model_labels::isolate_on_this_thread();
+        let first = intern_model_label(model);
+        let second = intern_model_label(model);
+        assert_eq!(&*first, model);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(!MODEL_LABELS.map.contains_key(model));
+
+        let too_long = "m".repeat(MAX_LABEL_BYTES + 1);
+        let over = intern_model_label(&too_long);
+        assert!(handles::is_sentinel(&over));
+
+        {
+            let _inner = local_model_labels::isolate_on_this_thread();
+            let inner_copy = intern_model_label(model);
+            assert_eq!(&*inner_copy, model);
+            assert!(!Arc::ptr_eq(&first, &inner_copy));
+        }
+        let after_inner = intern_model_label(model);
+        assert!(Arc::ptr_eq(&first, &after_inner));
+
+        let unwound = catch_unwind(|| {
+            let _panic_scope = local_model_labels::isolate_on_this_thread();
+            assert_eq!(
+                &*intern_model_label("unwound-local-model"),
+                "unwound-local-model"
+            );
+            panic!("intentional unwind");
+        });
+        let payload = unwound.expect_err("scope panics intentionally");
+        assert_eq!(payload.downcast_ref::<&str>(), Some(&"intentional unwind"));
+        assert!(!MODEL_LABELS.map.contains_key("unwound-local-model"));
+        assert!(Arc::ptr_eq(&first, &intern_model_label(model)));
+    }
+
+    #[test]
+    fn a_local_scope_admits_max_model_labels_names_then_the_sentinel() {
+        let _local = local_model_labels::isolate_on_this_thread();
+        for i in 0..MAX_MODEL_LABELS {
+            assert!(!handles::is_sentinel(&intern_model_label(&format!(
+                "cap-{i}"
+            ))));
+        }
+        assert!(handles::is_sentinel(&intern_model_label(
+            "one-past-the-cap"
+        )));
+        assert_eq!(&*intern_model_label("cap-0"), "cap-0");
+    }
+
+    #[test]
+    fn nested_and_non_lifo_labels_full_holds_stay_in_force_until_all_drop() {
+        let outer = labels_full::hold_on_this_thread();
+        drop(labels_full::hold_on_this_thread());
+        assert!(labels_full::on_this_thread());
+
+        let inner = labels_full::hold_on_this_thread();
+        drop(outer);
+        assert!(labels_full::on_this_thread());
+        drop(inner);
+        assert!(!labels_full::on_this_thread());
+    }
+
+    #[test]
+    fn local_model_labels_keeps_outer_labels_full_in_force_for_other_sets() {
+        let other_set = BoundedLabels::new(4);
+        let outer_full = labels_full::hold_on_this_thread();
+        {
+            let _local = local_model_labels::isolate_on_this_thread();
+            assert_eq!(&*intern_model_label("local-model-a"), "local-model-a");
+            assert_eq!(&*other_set.intern("tool-a"), BOUNDED_LABEL_SENTINEL);
+            assert_eq!(other_set.map.len(), 0);
+
+            drop(outer_full);
+            let _inner_full = labels_full::hold_on_this_thread();
+            assert!(handles::is_sentinel(&intern_model_label(
+                "blocked-after-rehold"
+            )));
+            assert_eq!(&*other_set.intern("tool-b"), BOUNDED_LABEL_SENTINEL);
+        }
+        assert!(!labels_full::on_this_thread());
+        assert_eq!(&*other_set.intern("tool-c"), "tool-c");
+    }
+
+    #[test]
+    fn labels_full_inside_and_outside_local_model_labels_nest_independently() {
+        let _outer_full = labels_full::hold_on_this_thread();
+        assert!(handles::is_sentinel(&intern_model_label(
+            "blocked-outside-local"
+        )));
+
+        {
+            let _local = local_model_labels::isolate_on_this_thread();
+            let admitted = intern_model_label("admitted-in-local-scope");
+            assert_eq!(&*admitted, "admitted-in-local-scope");
+            assert!(!MODEL_LABELS.map.contains_key("admitted-in-local-scope"));
+
+            {
+                let _inner_full = labels_full::hold_on_this_thread();
+                assert!(Arc::ptr_eq(
+                    &intern_model_label("admitted-in-local-scope"),
+                    &admitted
+                ));
+                assert!(handles::is_sentinel(&intern_model_label(
+                    "blocked-inside-local"
+                )));
+            }
+            assert_eq!(
+                &*intern_model_label("blocked-inside-local"),
+                "blocked-inside-local"
+            );
+        }
+
+        assert!(handles::is_sentinel(&intern_model_label(
+            "still-blocked-outside-local"
+        )));
     }
 }
