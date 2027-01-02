@@ -9,10 +9,12 @@ use std::{
 use arc_swap::ArcSwap;
 use tokio::sync::watch;
 
-use super::{roster::EngineRoster, subscription::SubscriptionKind};
+use super::{
+    roster::{DeliveryGate, EngineRoster},
+    subscription::SubscriptionKind,
+};
 use crate::{identity::basic::Worker, metrics::writers::Metrics, runtime::WorkerRuntime};
 
-pub(super) type DeliveryGate = Arc<parking_lot::RwLock<bool>>;
 pub(super) type DrainedMember = (Arc<dyn Worker>, u64, Arc<AtomicBool>);
 
 pub(super) struct DrainedActive {
@@ -170,30 +172,36 @@ pub(super) struct Slots<T> {
     engines: HashMap<String, EngineSlot<T>>,
     /// Each member's slot, by the member's URL: a URL has one member.
     keys: HashMap<String, String>,
-    pub(super) leaving: HashMap<String, (u64, watch::Receiver<()>)>,
-    pub(super) retire_cancels: HashMap<String, (Arc<AtomicBool>, Option<String>)>,
+    leaving: HashMap<String, (u64, watch::Receiver<()>)>,
+    retire_cancels: HashMap<String, (Arc<AtomicBool>, Option<String>)>,
     /// Mutated only under the collector's slot lock (via `join`, `leave`, `drain`,
     /// `finish_draining`, `mark_connected_drained`, and retrying-gen helpers), and compared under
     /// that lock; the inner mutex lets `arm_retire` and unstarted-stall cleanup snapshot before
     /// awaiting the slot lock.
-    pub(super) join_gens: Arc<parking_lot::Mutex<JoinGens>>,
+    join_gens: Arc<parking_lot::Mutex<JoinGens>>,
     draining_by_task: HashMap<u64, (Vec<DrainingMember>, DrainedActive)>,
     /// Active drained-task count by worker handle address; `Weak` entries in `draining_by_task` pin
     /// each address.
     draining_workers: HashMap<usize, usize>,
     waiting_count: usize,
     #[cfg(test)]
-    pub(super) before_retire_stall: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    before_retire_stall: parking_lot::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl<T> Default for Slots<T> {
     fn default() -> Self {
+        Self::with_join_gens(Arc::default())
+    }
+}
+
+impl<T> Slots<T> {
+    pub(super) fn with_join_gens(join_gens: Arc<parking_lot::Mutex<JoinGens>>) -> Self {
         Self {
             engines: HashMap::new(),
             keys: HashMap::new(),
             leaving: HashMap::new(),
             retire_cancels: HashMap::new(),
-            join_gens: Arc::default(),
+            join_gens,
             draining_by_task: HashMap::new(),
             draining_workers: HashMap::new(),
             waiting_count: 0,
@@ -201,9 +209,78 @@ impl<T> Default for Slots<T> {
             before_retire_stall: parking_lot::Mutex::new(None),
         }
     }
-}
 
-impl<T> Slots<T> {
+    pub(super) fn take_live_leaving(&mut self, url: &str) -> Option<watch::Receiver<()>> {
+        let (_, done) = self.leaving.get(url)?;
+        if done.has_changed().is_ok() {
+            return Some(done.clone());
+        }
+        self.leaving.remove(url);
+        None
+    }
+
+    pub(super) fn is_leaving(&self, url: &str) -> bool {
+        self.leaving.contains_key(url)
+    }
+
+    pub(super) fn begin_leaving(&mut self, url: String, id: u64, done: watch::Receiver<()>) {
+        self.leaving.insert(url, (id, done));
+    }
+
+    pub(super) fn finish_leaving(&mut self, url: &str, id: u64) {
+        if self.leaving.get(url).is_some_and(|(cur, _)| *cur == id) {
+            self.leaving.remove(url);
+        }
+    }
+
+    pub(super) fn drain_leaving(&mut self) -> Vec<watch::Receiver<()>> {
+        self.leaving.drain().map(|(_, (_, done))| done).collect()
+    }
+
+    pub(super) fn stored_retire_key(&self, url: &str) -> Option<&str> {
+        self.retire_cancels.get(url).and_then(|e| e.1.as_deref())
+    }
+
+    pub(super) fn register_retire_cancel(&mut self, url: &str, key: &str) -> Arc<AtomicBool> {
+        let slot = self.retire_cancels.entry(url.to_owned()).or_default();
+        slot.1 = (key != url).then(|| key.to_owned());
+        Arc::clone(&slot.0)
+    }
+
+    /// Remove the per-URL cancel entry once `cancel` is held only by the caller and the map.
+    pub(super) fn release_retire_cancel(&mut self, url: &str, cancel: &Arc<AtomicBool>) {
+        if self
+            .retire_cancels
+            .get(url)
+            .is_some_and(|e| Arc::ptr_eq(&e.0, cancel))
+            && Arc::strong_count(cancel) == 2
+        {
+            self.retire_cancels.remove(url);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn run_before_retire_stall(&self) {
+        if let Some(hook) = self.before_retire_stall.lock().take() {
+            hook();
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_before_retire_stall(&self, hook: impl FnOnce() + Send + 'static) {
+        *self.before_retire_stall.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_retire_cancels(&self) -> bool {
+        !self.retire_cancels.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_retire_cancel_for(&self, url: &str) -> bool {
+        self.retire_cancels.contains_key(url)
+    }
+
     pub(super) fn get(&self, key: &str) -> Option<&T> {
         self.engines.get(key)?.task.as_ref()
     }

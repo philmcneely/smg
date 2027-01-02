@@ -155,7 +155,7 @@ pub struct KvEventCollector<H: KvEventHost> {
     /// tasks hold a `Weak` reference so dropping the collector drops the map
     /// and closes their shutdown channels even if `Drop::try_lock` contends.
     worker_handles: Arc<Mutex<Slots<Slot>>>,
-    /// Shared with [`Slots::join_gens`] so `arm_retire` can snapshot a handle's generation before
+    /// Shared with [`Slots`] so `arm_retire` can snapshot a handle's generation before
     /// awaiting `worker_handles`; mutated only under `worker_handles`.
     join_gens: Arc<parking_lot::Mutex<JoinGens>>,
     /// Where the load records on the event streams go (`KvEventBatch.load`):
@@ -390,9 +390,7 @@ fn retire_worker_if_unjoined(
         && expected_gen.is_none_or(|g| handles.join_gen(worker) == g)
     {
         #[cfg(test)]
-        if let Some(hook) = handles.before_retire_stall.lock().take() {
-            hook();
-        }
+        handles.run_before_retire_stall();
         if liveness::retire_engine_stall_if(
             worker,
             expected_load_seq,
@@ -458,8 +456,8 @@ impl<H: KvEventHost> KvEventCollector<H> {
             .ok()
             .map(OnceLock::from)
             .unwrap_or_default();
-        let slots = Slots::default();
-        let join_gens = Arc::clone(&slots.join_gens);
+        let join_gens = Arc::default();
+        let slots = Slots::with_join_gens(Arc::clone(&join_gens));
         Self {
             host,
             worker_handles: Arc::new(Mutex::new(slots)),
@@ -679,7 +677,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             if self.stopped.load(Ordering::Relaxed) || !Self::still_held(&start, worker) {
                 return;
             }
-            if let Some(mut done) = Self::take_live_leaving(&mut handles, &url) {
+            if let Some(mut done) = handles.take_live_leaving(&url) {
                 drop(handles);
                 let _ = done.changed().await;
                 continue;
@@ -703,15 +701,6 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
         }
         self.finish_removal(&key, settled).await;
-    }
-
-    fn take_live_leaving(handles: &mut Slots<Slot>, url: &str) -> Option<watch::Receiver<()>> {
-        let (_, done) = handles.leaving.get(url)?;
-        if done.has_changed().is_ok() {
-            return Some(done.clone());
-        }
-        handles.leaving.remove(url);
-        None
     }
 
     /// Worker URLs currently filed in any subscription slot.
@@ -762,7 +751,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 retire_on_drop.worker = None;
                 return;
             }
-            if let Some(mut done) = Self::take_live_leaving(&mut handles, &url) {
+            if let Some(mut done) = handles.take_live_leaving(&url) {
                 drop(handles);
                 let _ = done.changed().await;
                 continue;
@@ -989,9 +978,9 @@ impl<H: KvEventHost> KvEventCollector<H> {
         left: Option<(&str, Member)>,
     ) -> Settled {
         let settled = Self::settle_slot(handles, start, key, left.as_ref().map(|(u, m)| (*u, m)));
-        if let Some((url, m)) = left.filter(|(u, m)| {
-            m.kind == SubscriptionKind::Events && !handles.leaving.contains_key(*u)
-        }) {
+        if let Some((url, m)) =
+            left.filter(|(u, m)| m.kind == SubscriptionKind::Events && !handles.is_leaving(u))
+        {
             if let Some(Slot::Removing(res)) = handles.get_mut(key) {
                 if res.worker_url != url {
                     res.departing.push((url.to_owned(), m));
@@ -1094,9 +1083,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let id = NEXT_SUBSCRIPTION_ID.fetch_add(1, Ordering::Relaxed);
         let (target, engine) = (url.to_owned(), key.to_owned());
         let model: Arc<str> = left.model_id.as_str().into();
-        handles
-            .leaving
-            .insert(target.clone(), (id, done_rx.clone()));
+        handles.begin_leaving(target.clone(), id, done_rx.clone());
         let (gauge, runtime) = (left.unavailable.clone(), left.runtime.clone());
         let (slots, host) = (Arc::downgrade(start.slots), Arc::clone(start.host));
         let (freed, avail) = (start.freed_places.clone(), Arc::clone(start.avail_lock));
@@ -1111,9 +1098,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             }
             if let Some(slots) = slots.upgrade() {
                 let mut guard = slots.lock().await;
-                if matches!(guard.leaving.get(&target), Some((cur, _)) if *cur == id) {
-                    guard.leaving.remove(&target);
-                }
+                guard.finish_leaving(&target, id);
                 Self::clear_flags(&guard, &avail, &target, gauge.as_ref(), runtime.as_ref());
             }
         });
@@ -1833,15 +1818,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                     Some((item.join_gen, item.load_seq)),
                 );
             }
-            // Held only here and by `retire_cancels`: no retirement of the URL is pending.
-            if handles
-                .retire_cancels
-                .get(&item.url)
-                .is_some_and(|e| Arc::ptr_eq(&e.0, &item.cancel))
-                && Arc::strong_count(&item.cancel) == 2
-            {
-                handles.retire_cancels.remove(&item.url);
-            }
+            handles.release_retire_cancel(&item.url, &item.cancel);
         }
     }
 
@@ -1882,7 +1859,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
         let (queued_gen, queued_load_seq) =
             expected.unwrap_or_else(|| (handles.join_gen(worker), current_load_seq()));
         let base = worker.base_url();
-        let stored = handles.retire_cancels.get(url).and_then(|e| e.1.as_deref());
+        let stored = handles.stored_retire_key(url);
         let extra = extra_key.or(stored).map(str::to_owned);
         let same = |e: &PendingRetire| {
             !e.cancel.load(Ordering::Relaxed)
@@ -1900,9 +1877,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
                 if let Some(e) = res.retiring.iter().find(|e| same(e)) {
                     *done = Some(Arc::clone(&e.done));
                 } else {
-                    let slot = handles.retire_cancels.entry(url.to_string()).or_default();
-                    slot.1 = (key != url).then(|| key.to_string());
-                    let cancel = Arc::clone(&slot.0);
+                    let cancel = handles.register_retire_cancel(url, key);
                     if let Some(Slot::Removing(res)) = handles.get_mut(key) {
                         let f = Arc::clone(done.get_or_insert_default());
                         res.retiring.push(PendingRetire {
@@ -1921,15 +1896,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             if let Some(pos) = res.retiring.iter().position(same) {
                 let item = res.retiring.swap_remove(pos);
                 done.get_or_insert(item.done);
-                // Held only here and by `retire_cancels`: no retirement of the URL is pending.
-                if handles
-                    .retire_cancels
-                    .get(&item.url)
-                    .is_some_and(|e| Arc::ptr_eq(&e.0, &item.cancel))
-                    && Arc::strong_count(&item.cancel) == 2
-                {
-                    handles.retire_cancels.remove(&item.url);
-                }
+                handles.release_retire_cancel(&item.url, &item.cancel);
             }
             Self::lift_reservation(handles, start, key, id);
             if !can_retire(handles) {
@@ -2389,7 +2356,7 @@ impl<H: KvEventHost> KvEventCollector<H> {
             let mut handles = self.worker_handles.lock().await;
             self.stopped.store(true, Ordering::SeqCst);
             let mut active = Vec::new();
-            let mut leaving: Vec<_> = handles.leaving.drain().map(|(_, (_, done))| done).collect();
+            let mut leaving = handles.drain_leaving();
             let mut dead_draining = Vec::new();
             for id in handles.draining_ids() {
                 if let Some(draining) = handles.draining_active(id) {
@@ -6805,12 +6772,7 @@ mod tests {
             assert_eq!(collector.slot_ids(w_http.url()).await, (None, None));
             assert_eq!(collector.slot_ids(&shared).await, (None, None));
             assert!(
-                collector
-                    .worker_handles
-                    .lock()
-                    .await
-                    .retire_cancels
-                    .is_empty(),
+                !collector.worker_handles.lock().await.has_retire_cancels(),
                 "completed retirement must prune per-URL cancel entry (url_first={url_first})"
             );
             assert!(
@@ -7018,7 +6980,7 @@ mod tests {
                         handles.key_of(worker.url()).is_none()
                             && KvEventCollector::<NotifyHost>::ids_under(&handles, &loads_key)
                                 == (None, None)
-                            && handles.retire_cancels.contains_key(worker.url())
+                            && handles.has_retire_cancel_for(worker.url())
                     };
                     if ready {
                         break;
@@ -7056,12 +7018,7 @@ mod tests {
         }
         drop(url_done_tx);
         assert_eq!(collector.slot_ids(worker.url()).await, (None, None));
-        assert!(collector
-            .worker_handles
-            .lock()
-            .await
-            .retire_cancels
-            .is_empty());
+        assert!(!collector.worker_handles.lock().await.has_retire_cancels());
         collector.stop().await;
     }
 
@@ -11022,14 +10979,13 @@ mod tests {
         let mon_cb = Arc::clone(&monitor);
         let w_cb = Arc::clone(&w);
         let load_cb = stalled_load.clone();
-        *collector
+        collector
             .worker_handles
             .lock()
             .await
-            .before_retire_stall
-            .lock() = Some(Box::new(move || {
-            mon_cb.apply_pushed_load(&w_cb, 0, &load_cb, Instant::now());
-        }));
+            .set_before_retire_stall(move || {
+                mon_cb.apply_pushed_load(&w_cb, 0, &load_cb, Instant::now());
+            });
 
         collector
             .retire_unstarted_stalls_async(&[Arc::clone(&w)])
@@ -11068,14 +11024,13 @@ mod tests {
         let mon_cb2 = Arc::clone(&monitor);
         let w2_cb = Arc::clone(&w2);
         let load_cb2 = stalled_load.clone();
-        *collector
+        collector
             .worker_handles
             .lock()
             .await
-            .before_retire_stall
-            .lock() = Some(Box::new(move || {
-            mon_cb2.apply_pushed_load(&w2_cb, 0, &load_cb2, Instant::now());
-        }));
+            .set_before_retire_stall(move || {
+                mon_cb2.apply_pushed_load(&w2_cb, 0, &load_cb2, Instant::now());
+            });
         drop(switch);
         let _ = release_tx.send(());
         monitor.flush_pushed_for_test();
@@ -11904,8 +11859,7 @@ mod tests {
             .worker_handles
             .lock()
             .await
-            .leaving
-            .insert(rank1.url().to_string(), (0, closed_rx));
+            .begin_leaving(rank1.url().to_string(), 0, closed_rx);
         collector
             .restart_worker_stream(&rank1, SubscriptionKind::Events)
             .await;
@@ -11914,8 +11868,7 @@ mod tests {
                 .worker_handles
                 .lock()
                 .await
-                .leaving
-                .contains_key(rank1.url()),
+                .is_leaving(rank1.url()),
             "closed leaving entry must be pruned"
         );
         collector.stop().await;

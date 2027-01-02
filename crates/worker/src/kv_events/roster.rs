@@ -11,8 +11,9 @@ use rustc_hash::FxHashMap;
 #[cfg(test)]
 use tokio::sync::oneshot;
 
-use super::slots::DeliveryGate;
 use crate::identity::basic::Worker;
+
+pub(super) type DeliveryGate = Arc<parking_lot::RwLock<bool>>;
 
 const DENSE_RANK_CAP: usize = 256;
 
